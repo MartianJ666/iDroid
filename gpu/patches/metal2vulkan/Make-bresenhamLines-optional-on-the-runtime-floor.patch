@@ -24,7 +24,7 @@ Signed-off-by: MartianJ666 <249519984+MartianJ666@users.noreply.github.com>
  8 files changed, 67 insertions(+), 39 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index f854441..281d0c5 100644
+index f854441220e3c9642fdf47520b0b5e0726650046..281d0c569370618b37568079606be3e1a5006ab0 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -10123,7 +10123,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -62,7 +62,7 @@ index f854441..281d0c5 100644
  
  A fragment function whose group operations read, combine or count other lanes has one form: its
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6f85e33..e491091 100644
+index 6f85e337e59ff7aad3759ab831b31657edf546eb..e491091192b12be7022bc0b6b32288ca5683c924 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -322,6 +322,8 @@ pub(crate) struct Core {
@@ -98,7 +98,7 @@ index 6f85e33..e491091 100644
              secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
                  .contains(&floor::DriverBug::SecondaryInDynamicRendering),
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 4d021f2..2cb51a8 100644
+index 4d021f2924f96139b81c9053fdd953e5280b1f13..2cb51a8ab7c2d8bd1d69154c1a8608511b2042fe 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -25,12 +25,8 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
@@ -170,7 +170,7 @@ index 4d021f2..2cb51a8 100644
      let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
          && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 2755daa..6e26f00 100644
+index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..6e26f0017640910349d9fc222fa3fe5bb21bab8d 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -4127,7 +4127,7 @@ impl RenderCompiled {
@@ -183,7 +183,7 @@ index 2755daa..6e26f00 100644
          }
          // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index b364bed..446b75e 100644
+index b364bede2fba4667870fe61de528b03e66357d6b..446b75efd14884ae31fe653a4d29f8be1b8b3f8b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -10,7 +10,7 @@ use crate::floor::{
@@ -295,7 +295,7 @@ index b364bed..446b75e 100644
              features = features.push_next(&mut maximal_reconvergence);
          }
 diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-index 33a4f0a..b7ec70d 100644
+index 33a4f0a855dcd3912394533cf10aee81e03d6e9b..b7ec70d91eadcfd3acc8f2eeb8a15e084763f3b7 100644
 --- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
 +++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
 @@ -1117,8 +1117,7 @@
@@ -319,7 +319,7 @@ index 33a4f0a..b7ec70d 100644
        },
        "properties": {
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 18e3947..7702a2f 100644
+index 18e3947eea7face80390ec8efa618b8cddfafae7..7702a2f1a22c1710ed6b3345fde5152b7ae2f016 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
 @@ -497,12 +497,12 @@ const-value	metal2vulkan-runtime::floor::ATTACHMENT_READ_EXTENSIONS	&[ash::ext::
@@ -338,7 +338,7 @@ index 18e3947..7702a2f 100644
  const-value	metal2vulkan-runtime::floor::PIPELINE_LIBRARY_EXTENSIONS	&[ash::khr::pipeline_library::NAME, ash::ext::graphics_pipeline_library::NAME]
  const-value	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	&[ash::ext::rasterization_order_attachment_access::NAME]
 diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
-index f9da3ba..fc6d48d 100755
+index f9da3ba4d868e15d5e20fbee205a8cd77682107a..fc6d48da0c3396e090a13bac7698f301949b3cf8 100755
 --- a/scripts/regen-device-profiles/regen_device_profiles.py
 +++ b/scripts/regen-device-profiles/regen_device_profiles.py
 @@ -103,7 +103,6 @@ REQUIRED_FEATURES_BLOCK = "m2v_required_features"
@@ -357,6 +357,3 @@ index f9da3ba..fc6d48d 100755
      },
      "properties": {
          "VkPhysicalDeviceProperties": {"limits": {
--- 
-2.53.0.windows.2
-

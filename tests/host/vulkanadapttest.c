@@ -406,6 +406,31 @@ static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* l
     return VK_SUCCESS;
 }
 
+static _Atomic int uds_conc_entered, uds_conc_release, uds_conc_finished, uds_conc_submits;
+
+static void VKAPI_CALL mock_blocking_uds(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
+                                         uint32_t nc, const VkCopyDescriptorSet* c) {
+    (void)dev; (void)nw; (void)w; (void)nc; (void)c;
+    atomic_store_explicit(&uds_conc_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&uds_conc_release, memory_order_acquire))
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    atomic_store_explicit(&uds_conc_finished, 1, memory_order_release);
+}
+
+static VkResult VKAPI_CALL mock_conc_submit(VkQueue q, uint32_t n, const VkSubmitInfo* s,
+                                            VkFence fence) {
+    (void)q; (void)n; (void)s; (void)fence;
+    assert(atomic_load_explicit(&uds_conc_finished, memory_order_acquire) == 1);
+    atomic_fetch_add_explicit(&uds_conc_submits, 1, memory_order_acq_rel);
+    return VK_SUCCESS;
+}
+
+static void* conc_submit_worker(void* arg) {
+    VkQueue q = (VkQueue)arg;
+    assert(QueueSubmit2(q, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
+    return NULL;
+}
+
 int main(void) {
     repeated_draws();
     submissions();
@@ -764,7 +789,7 @@ int main(void) {
             (1u << 16) | 56u,                           // OpFunctionEnd
         };
         size_t nw = 0;
-        uint32_t* kept = rewrite_spirv(mod, sizeof mod / 4, &nw, 1, 0);
+        uint32_t* kept = rewrite_spirv(mod, sizeof mod / 4, &nw, 1);
         assert(kept != NULL);
         int found_init_var = 0;
         for (size_t i = 5; i < nw; i += kept[i] >> 16)
@@ -773,7 +798,7 @@ int main(void) {
         assert(found_init_var);
         free(kept);
 
-        uint32_t* emu = rewrite_spirv(mod, sizeof mod / 4, &nw, 0, 0);
+        uint32_t* emu = rewrite_spirv(mod, sizeof mod / 4, &nw, 0);
         assert(emu != NULL);
         int stripped_var = 0, saw_fn_var = 0, saw_branch_cond = 0, saw_store = 0, saw_barrier = 0;
         for (size_t i = 5; i < nw; i += emu[i] >> 16) {
@@ -944,5 +969,62 @@ int main(void) {
                writes[3].dstArrayElement == 10 && writes[3].descriptorCount == 1 &&
                writes[3].pImageInfo[0].imageView == v_s2);
         puts("Vulkan adapter: descriptor update coalescing passed");
+    }
+
+    // Concurrent flush synchronization: a second thread calling QueueSubmit2 while another
+    // thread is inside the driver's UpdateDescriptorSets must wait until the flush completes.
+    {
+        Device conc_dev = {0};
+        conc_dev.handle = (VkDevice)(uintptr_t)0x5001;
+        conc_dev.coalesce_uds = 1;
+        pthread_mutex_init(&conc_dev.uds_lock, NULL);
+        atomic_init(&conc_dev.uds_pending, 0);
+        conc_dev.UpdateDescriptorSets = mock_blocking_uds;
+        conc_dev.QueueSubmit = mock_conc_submit;
+        VkQueue conc_q = (VkQueue)(uintptr_t)0x5002;
+        map_put(&devices, H(conc_dev.handle), &conc_dev);
+        map_put(&queues, H(conc_q), &conc_dev);
+
+        atomic_store(&uds_conc_entered, 0);
+        atomic_store(&uds_conc_release, 0);
+        atomic_store(&uds_conc_finished, 0);
+        atomic_store(&uds_conc_submits, 0);
+
+        VkDescriptorImageInfo ii = {VK_NULL_HANDLE, (VkImageView)(uintptr_t)0x5003,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                  NULL,
+                                  (VkDescriptorSet)(uintptr_t)0x5004,
+                                  0,
+                                  0,
+                                  1,
+                                  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                  &ii,
+                                  NULL,
+                                  NULL};
+        UpdateDescriptorSets(conc_dev.handle, 1, &w, 0, NULL);
+        assert(atomic_load(&conc_dev.uds_pending) == 1);
+
+        pthread_t t1, t2;
+        assert(pthread_create(&t1, NULL, conc_submit_worker, conc_q) == 0);
+        while (!atomic_load_explicit(&uds_conc_entered, memory_order_acquire))
+            nanosleep(&(struct timespec){0, 1000000}, NULL);
+        assert(pthread_create(&t2, NULL, conc_submit_worker, conc_q) == 0);
+        nanosleep(&(struct timespec){0, 20000000}, NULL);
+        assert(atomic_load_explicit(&uds_conc_submits, memory_order_acquire) == 0);
+        atomic_store_explicit(&uds_conc_release, 1, memory_order_release);
+        assert(pthread_join(t1, NULL) == 0);
+        assert(pthread_join(t2, NULL) == 0);
+        assert(atomic_load_explicit(&uds_conc_finished, memory_order_acquire) == 1);
+        assert(atomic_load_explicit(&uds_conc_submits, memory_order_acquire) == 2);
+        assert(atomic_load_explicit(&conc_dev.uds_pending, memory_order_acquire) == 0);
+
+        map_take(&queues, H(conc_q));
+        map_take(&devices, H(conc_dev.handle));
+        free(conc_dev.uds_entries);
+        free(conc_dev.uds_infos);
+        free(conc_dev.uds_writes);
+        pthread_mutex_destroy(&conc_dev.uds_lock);
+        puts("Vulkan adapter: concurrent descriptor flush synchronization passed");
     }
 }

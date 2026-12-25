@@ -255,7 +255,6 @@ typedef struct Physical {
     int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     int lower_bitcast_i64_v2;  // lower OpBitcast between uvec2/ivec2 and uint64/int64 in SPIR-V
-    int emulate_demote;        // advertise shaderDemoteToHelperInvocation, lower to OpKill in SPIR-V
     int emulate_subgroup_ctrl; // advertise subgroupSizeControl + computeFullSubgroups, strip stage flags
     int emulate_cache_ctrl;    // advertise pipelineCreationCacheControl, strip create flags
     int emulate_robust_image;  // verified hardware robustImageAccess on Maleoon 910 (0x761b408f)
@@ -333,7 +332,6 @@ typedef struct Device {
     Map passes;  // key hash -> RenderPassEntry list
     struct PassEntry* pass_list;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
-    int demote_as_kill;  // lower OpDemoteToHelperInvocation to OpKill in SPIR-V
     VkPipelineCache pipe_cache;  // shared cache for deferred extended-dynamic-state variants
     int coalesce_uds;            // Maleoon 910: defer & merge small image/sampler UDS writes
     pthread_mutex_t uds_lock;
@@ -763,8 +761,11 @@ static void flush_uds_locked(Device* d) {
     }
     uint32_t nw = coalesce_pending_uds((PendingUds*)d->uds_entries, n, d->uds_infos, d->uds_writes);
     d->uds_count = 0;
-    atomic_store_explicit(&d->uds_pending, 0, memory_order_release);
     if (nw) d->UpdateDescriptorSets(d->handle, nw, d->uds_writes, 0, NULL);
+    // Clear uds_pending only after the driver update finishes while still holding uds_lock,
+    // so concurrent QueueSubmit2 / SignalSemaphore / DestroyImageView callers cannot bypass the
+    // lock and observe stale descriptors or destroy an in-flight view.
+    atomic_store_explicit(&d->uds_pending, 0, memory_order_release);
 }
 
 static inline void flush_uds(Device* d) {
@@ -1926,15 +1927,12 @@ enum {
     OP_VARIABLE = 59,
     OP_KILL = 252,
     OP_TERMINATE_INVOCATION = 4416,
-    CAP_DEMOTE_TO_HELPER = 5379,
-    OP_DEMOTE_TO_HELPER = 5380,
 };
 
 // The extension SPIR-V 1.4 needs for a capability 1.5 or 1.6 made core, or NULL.
-static const char* extension_of(uint32_t cap, int demote_as_kill) {
+static const char* extension_of(uint32_t cap) {
     switch (cap) {
-        case CAP_DEMOTE_TO_HELPER:
-            return demote_as_kill ? NULL : "SPV_EXT_demote_to_helper_invocation";
+        case 5379: return "SPV_EXT_demote_to_helper_invocation";
         case 5347: return "SPV_KHR_physical_storage_buffer";
         case 5345:
         case 5346: return "SPV_KHR_vulkan_memory_model";
@@ -1957,7 +1955,7 @@ static int spirv_string_eq(const uint32_t* w, uint32_t n, const char* s) {
 // followed by a uniform OpControlBarrier after reconvergence, preserving Vulkan 1.3's
 // shaderZeroInitializeWorkgroupMemory guarantee without concurrent non-atomic writes.
 static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_words,
-                               int native_wg_zero, int demote_as_kill) {
+                               int native_wg_zero) {
     if (words < 5 || in[0] != 0x07230203) return NULL;
     enum {
         OP_ENTRY_POINT = 15,
@@ -1987,21 +1985,15 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
     uint32_t wg_var[64], wg_init[64];
     int nwg = 0;
     uint32_t bool_type = 0, u32_type = 0, u32_in_ptr = 0, li_var = 0;
-    int has_demote = 0;
     for (size_t i = 5; i < words;) {
         uint32_t n = in[i] >> 16, op = in[i] & 0xffff;
         if (!n || i + n > words) return NULL;
         if (op == OP_CAPABILITY) {
-            if (demote_as_kill && n == 2 && in[i + 1] == CAP_DEMOTE_TO_HELPER) has_demote = 1;
-            const char* e = extension_of(in[i + 1], demote_as_kill);
+            const char* e = extension_of(in[i + 1]);
             int dup = 0;
             for (int k = 0; k < nneed; k++) dup |= e && !strcmp(need[k], e);
             if (e && !dup && nneed < 16) need[nneed++] = e;
-        } else if (op == OP_DEMOTE_TO_HELPER && demote_as_kill) {
-            has_demote = 1;
         } else if (op == OP_EXTENSION && nhave < 32) {
-            if (demote_as_kill && spirv_string_eq(&in[i + 1], n - 1, "SPV_EXT_demote_to_helper_invocation"))
-                has_demote = 1;
             have[nhave++] = (const char*)&in[i + 1];
         } else if (op == OP_ENTRY_POINT && n >= 4 && nentry < 8) {
             entry_fns[nentry++] = in[i + 2];
@@ -2023,7 +2015,7 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
         }
         i += n;
     }
-    if (in[1] <= 0x00010400 && nwg == 0 && !has_demote) return NULL;
+    if (in[1] <= 0x00010400 && nwg == 0) return NULL;
     size_t extra = 0;
     for (int k = 0; k < nneed; k++) extra += 1 + (strlen(need[k]) + 4) / 4;
     uint32_t bound = in[3], c_zero = 0, wg_scope = 0, wg_sem = 0;
@@ -2123,18 +2115,11 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
             out[o++] = 0x108u;  // MemorySemantics::AcquireRelease | WorkgroupMemory
             wg_decls_placed = 1;
         }
-        if (demote_as_kill && op == OP_CAPABILITY && n == 2 && in[i + 1] == CAP_DEMOTE_TO_HELPER) {
+        if (op == OP_EXTENSION && spirv_string_eq(&in[i + 1], n - 1, "SPV_KHR_terminate_invocation")) {
             i += n;
             continue;
         }
-        if (op == OP_EXTENSION &&
-            (spirv_string_eq(&in[i + 1], n - 1, "SPV_KHR_terminate_invocation") ||
-             (demote_as_kill &&
-              spirv_string_eq(&in[i + 1], n - 1, "SPV_EXT_demote_to_helper_invocation")))) {
-            i += n;
-            continue;
-        }
-        if (op == OP_TERMINATE_INVOCATION || (demote_as_kill && op == OP_DEMOTE_TO_HELPER)) {
+        if (op == OP_TERMINATE_INVOCATION) {
             out[o++] = (1u << 16) | OP_KILL;
             i += n;
             continue;
@@ -2812,8 +2797,7 @@ static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModule
     uint32_t* code = NULL;
     if (info && info->pCode && (info->codeSize & 3) == 0) {
         if (d->physical->adapted)
-            code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero,
-                                 d->demote_as_kill);
+            code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
         if (d->physical->strip_dyn_index_caps) {
             size_t stripped_words = 0;
             uint32_t* stripped = strip_dyn_index_caps_spirv(code ? code : info->pCode,
@@ -2961,16 +2945,15 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     }
     if (maleoon910) {
         p->lower_bitcast_i64_v2 = 1;
-        p->emulate_demote = !has_ext(p, "VK_EXT_shader_demote_to_helper_invocation");
         p->emulate_subgroup_ctrl = !has_ext(p, "VK_EXT_subgroup_size_control");
         p->emulate_cache_ctrl = !has_ext(p, "VK_EXT_pipeline_creation_cache_control");
         p->emulate_robust_image = !has_ext(p, "VK_EXT_image_robustness");
         p->emulate_raster_order = !has_ext(p, "VK_EXT_rasterization_order_attachment_access") &&
                                   !has_ext(p, "VK_ARM_rasterization_order_attachment_access");
         p->coalesce_uds = 1;
-        say("Maleoon 910 Vulkan 1.2 workarounds active: demote=%d subgroup_ctrl=%d "
+        say("Maleoon 910 Vulkan 1.2 workarounds active: subgroup_ctrl=%d "
             "cache_ctrl=%d robust_image=%d raster_order=%d",
-            p->emulate_demote, p->emulate_subgroup_ctrl,
+            p->emulate_subgroup_ctrl,
             p->emulate_cache_ctrl, p->emulate_robust_image, p->emulate_raster_order);
     }
     if (p->adapted)
@@ -3298,8 +3281,7 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         v->pipelineCreationCacheControl =
             p->emulate_cache_ctrl ? VK_TRUE : pccc.pipelineCreationCacheControl;
         v->privateData = VK_FALSE;
-        v->shaderDemoteToHelperInvocation =
-            p->emulate_demote ? VK_TRUE : dth.shaderDemoteToHelperInvocation;
+        v->shaderDemoteToHelperInvocation = dth.shaderDemoteToHelperInvocation;
         v->shaderTerminateInvocation = VK_TRUE;            // as OpKill
         v->subgroupSizeControl = p->emulate_subgroup_ctrl ? VK_TRUE : ssc.subgroupSizeControl;
         v->computeFullSubgroups = p->emulate_subgroup_ctrl ? VK_TRUE : ssc.computeFullSubgroups;
@@ -3699,7 +3681,6 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     d->physical = p;
     d->workgroup_zero =
         has_ext(p, "VK_KHR_zero_initialize_workgroup_memory") && ziwm.shaderZeroInitializeWorkgroupMemory;
-    d->demote_as_kill = p->emulate_demote;
     pthread_mutex_init(&d->lock, NULL);
     d->gdpa = (PFN_vkGetDeviceProcAddr)in->gipa(in->handle, "vkGetDeviceProcAddr");
 #define FN(name) d->name = (PFN_vk##name)driver_fn(d, "vk" #name);
