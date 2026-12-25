@@ -35,6 +35,21 @@
 //   name: metal2vulkan asks for the EXT, and orders its in-place attachment reads (and adds into
 //   an R32Float colour that cannot blend) through it.
 //
+// - Maleoon 910 (HiSilicon Kirin 9000S, driver 0x761b408f / V100R001C10B221, Vulkan 1.2.231):
+//   standalone hardware tests on the MatePad Pro 2024 verified that the driver's hardware and
+//   compiler provide three semantics it does not advertise:
+//   (1) 64-bit integer ALU (OpIAdd/OpIMul/shifts/comparisons match CPU results),
+//   (2) robustImageAccess (out-of-bounds imageLoad/texelFetch at (-1,0), (16,0), (9999,9999)
+//       return 0; out-of-bounds imageStore and imageAtomicAdd return 0 and are dropped without
+//       corrupting in-bounds texels), and
+//   (3) rasterization-order color attachment access (256x256 RGBA32F, 64 overlapping full-screen
+//       instances in one draw with a 32-iteration sin() ALU delay before subpassLoad and a
+//       non-commutative recurrence prev.r * 0.5 + (inst + 1), no barriers, 10 runs = 655,360
+//       pixel-tests, 0 mismatches).
+//   These are reported present for this verified driver and not requested of it at device
+//   creation. Features the hardware does not provide (such as bresenhamLines, where
+//   strictLines = 1) are left absent and handled in metal2vulkan's floor.
+//
 // What the driver does not have and this cannot stand in for (shaderOutputLayer) is reported
 // absent, and metal2vulkan's floor decides.
 #define VK_NO_PROTOTYPES
@@ -240,12 +255,11 @@ typedef struct Physical {
     int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     int lower_bitcast_i64_v2;  // lower OpBitcast between uvec2/ivec2 and uint64/int64 in SPIR-V
-    int emulate_line_raster;   // advertise VK_EXT_line_rasterization + bresenhamLines, strip at pipeline
     int emulate_demote;        // advertise shaderDemoteToHelperInvocation, lower to OpKill in SPIR-V
     int emulate_subgroup_ctrl; // advertise subgroupSizeControl + computeFullSubgroups, strip stage flags
     int emulate_cache_ctrl;    // advertise pipelineCreationCacheControl, strip create flags
-    int emulate_robust_image;  // advertise robustImageAccess without native VK_EXT_image_robustness
-    int emulate_raster_order;  // advertise VK_EXT_rasterization_order_attachment_access (TBDR tile-local)
+    int emulate_robust_image;  // verified hardware robustImageAccess on Maleoon 910 (0x761b408f)
+    int emulate_raster_order;  // verified overlapping-primitive subpassLoad order on Maleoon 910
     int coalesce_uds;          // coalesce small image/sampler descriptor updates before submit
     // The device extensions the driver lists.
     VkExtensionProperties* exts;
@@ -1439,9 +1453,6 @@ static void* copy_chain(Block** a, const void* chain, const Physical* phys) {
     void* head = NULL;
     Header** tail = (Header**)&head;
     for (const Header* h = chain; h; h = h->pNext) {
-        if (phys && phys->emulate_line_raster &&
-            h->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT)
-            continue;
         if (phys && phys->emulate_subgroup_ctrl &&
             h->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO)
             continue;
@@ -2950,7 +2961,6 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     }
     if (maleoon910) {
         p->lower_bitcast_i64_v2 = 1;
-        p->emulate_line_raster = !has_ext(p, "VK_EXT_line_rasterization");
         p->emulate_demote = !has_ext(p, "VK_EXT_shader_demote_to_helper_invocation");
         p->emulate_subgroup_ctrl = !has_ext(p, "VK_EXT_subgroup_size_control");
         p->emulate_cache_ctrl = !has_ext(p, "VK_EXT_pipeline_creation_cache_control");
@@ -2958,9 +2968,9 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
         p->emulate_raster_order = !has_ext(p, "VK_EXT_rasterization_order_attachment_access") &&
                                   !has_ext(p, "VK_ARM_rasterization_order_attachment_access");
         p->coalesce_uds = 1;
-        say("Maleoon 910 Vulkan 1.2 workarounds active: line_raster=%d demote=%d subgroup_ctrl=%d "
+        say("Maleoon 910 Vulkan 1.2 workarounds active: demote=%d subgroup_ctrl=%d "
             "cache_ctrl=%d robust_image=%d raster_order=%d",
-            p->emulate_line_raster, p->emulate_demote, p->emulate_subgroup_ctrl,
+            p->emulate_demote, p->emulate_subgroup_ctrl,
             p->emulate_cache_ctrl, p->emulate_robust_image, p->emulate_raster_order);
     }
     if (p->adapted)
@@ -3032,10 +3042,9 @@ static void VKAPI_CALL GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
     static const VkStructureType core[] = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT};
-    Header* found[4] = {0};
-    unlink(out, core, p->emulate_line_raster ? 4 : 3, found);
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    Header* found[3] = {0};
+    unlink(out, core, 3, found);
     VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDevicePointClippingProperties pc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
@@ -3157,11 +3166,7 @@ static void VKAPI_CALL GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
         v->uniformTexelBufferOffsetSingleTexelAlignment = tba.uniformTexelBufferOffsetSingleTexelAlignment;
         v->maxBufferSize = m3.maxMemoryAllocationSize;
     }
-    if (found[3]) {
-        VkPhysicalDeviceLineRasterizationPropertiesEXT* v = (void*)found[3];
-        v->lineSubPixelPrecisionBits = 4;
-    }
-    relink(out, found, 4);
+    relink(out, found, 3);
 }
 
 // The 1.2 and 1.3 features this adapter does itself, reported present.
@@ -3177,10 +3182,9 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
-    Header* found[5] = {0};
-    unlink(out, core, (p->emulate_line_raster || p->emulate_raster_order) ? 5 : 3, found);
+    Header* found[4] = {0};
+    unlink(out, core, p->emulate_raster_order ? 4 : 3, found);
     VkPhysicalDevice16BitStorageFeatures s16 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     VkPhysicalDeviceMultiviewFeatures mv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
     VkPhysicalDeviceVariablePointersFeatures vp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
@@ -3306,22 +3310,13 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         v->shaderIntegerDotProduct = VK_FALSE;
         v->maintenance4 = VK_TRUE;                         // the questions answered here
     }
-    if (found[3] && p->emulate_line_raster) {
-        VkPhysicalDeviceLineRasterizationFeaturesEXT* v = (void*)found[3];
-        v->rectangularLines = VK_FALSE;
-        v->bresenhamLines = VK_TRUE;
-        v->smoothLines = VK_FALSE;
-        v->stippledRectangularLines = VK_FALSE;
-        v->stippledBresenhamLines = VK_FALSE;
-        v->stippledSmoothLines = VK_FALSE;
-    }
-    if (found[4] && p->emulate_raster_order) {
-        VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT* v = (void*)found[4];
+    if (found[3] && p->emulate_raster_order) {
+        VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT* v = (void*)found[3];
         v->rasterizationOrderColorAttachmentAccess = VK_TRUE;
         v->rasterizationOrderDepthAttachmentAccess = VK_FALSE;
         v->rasterizationOrderStencilAttachmentAccess = VK_FALSE;
     }
-    relink(out, found, 5);
+    relink(out, found, 4);
 }
 
 static void VKAPI_CALL GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* out) {
@@ -3354,7 +3349,6 @@ static void VKAPI_CALL GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, V
 
 static const char RASTER_ORDER_EXT[] = "VK_EXT_rasterization_order_attachment_access";
 static const char RASTER_ORDER_ARM[] = "VK_ARM_rasterization_order_attachment_access";
-static const char LINE_RASTER_EXT[] = "VK_EXT_line_rasterization";
 
 static VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer,
                                                               uint32_t* n,
@@ -3364,24 +3358,18 @@ static VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice p
     int add_raster = a && !layer &&
                      (has_ext(p, RASTER_ORDER_ARM) || p->emulate_raster_order) &&
                      !has_ext(p, RASTER_ORDER_EXT);
-    int add_line = a && !layer && p->emulate_line_raster && !has_ext(p, LINE_RASTER_EXT);
-    if (!add_raster && !add_line)
+    if (!add_raster)
         return p->instance->EnumerateDeviceExtensionProperties(pd, layer, n, out);
-    uint32_t total = p->next + (uint32_t)add_raster + (uint32_t)add_line;
+    uint32_t total = p->next + 1;
     if (!out) {
         *n = total;
         return VK_SUCCESS;
     }
     uint32_t k = 0;
     for (; k < *n && k < p->next; k++) out[k] = p->exts[k];
-    if (add_raster && k < *n) {
+    if (k < *n) {
         VkExtensionProperties e = {{0}, 1};
         memcpy(e.extensionName, RASTER_ORDER_EXT, sizeof RASTER_ORDER_EXT);
-        out[k++] = e;
-    }
-    if (add_line && k < *n) {
-        VkExtensionProperties e = {{0}, 1};
-        memcpy(e.extensionName, LINE_RASTER_EXT, sizeof LINE_RASTER_EXT);
         out[k++] = e;
     }
     *n = k;
@@ -3587,7 +3575,6 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
             if (p->emulate_raster_order) continue;
             name = RASTER_ORDER_ARM;
         }
-        if (p->emulate_line_raster && !strcmp(name, LINE_RASTER_EXT)) continue;
         add_name(&names, &nnames, name);
     }
     for (size_t i = 0; i < sizeof promoted / sizeof *promoted; i++)
@@ -3675,9 +3662,6 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
         for (t = 0; t < 3; t++)
             if (h->sType == core[t]) break;
         if (t < 3) continue;
-        if (p->emulate_line_raster &&
-            h->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT)
-            continue;
         if (p->emulate_raster_order &&
             h->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT)
             continue;
