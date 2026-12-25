@@ -425,6 +425,29 @@ static VkResult VKAPI_CALL mock_conc_submit(VkQueue q, uint32_t n, const VkSubmi
     return VK_SUCCESS;
 }
 
+static unsigned mock_compute_pipe_calls, mock_gfx_pipe_calls;
+
+static VkResult VKAPI_CALL mock_create_compute_pipes(VkDevice dev, VkPipelineCache cache,
+                                                     uint32_t n,
+                                                     const VkComputePipelineCreateInfo* infos,
+                                                     const VkAllocationCallbacks* alloc,
+                                                     VkPipeline* out) {
+    (void)dev; (void)cache; (void)infos; (void)alloc;
+    mock_compute_pipe_calls += n;
+    for (uint32_t i = 0; i < n; i++) out[i] = (VkPipeline)(uintptr_t)(0x7000 + mock_compute_pipe_calls + i);
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL mock_create_gfx_pipes(VkDevice dev, VkPipelineCache cache, uint32_t n,
+                                                 const VkGraphicsPipelineCreateInfo* infos,
+                                                 const VkAllocationCallbacks* alloc,
+                                                 VkPipeline* out) {
+    (void)dev; (void)cache; (void)infos; (void)alloc;
+    mock_gfx_pipe_calls += n;
+    for (uint32_t i = 0; i < n; i++) out[i] = (VkPipeline)(uintptr_t)(0x7100 + mock_gfx_pipe_calls + i);
+    return VK_SUCCESS;
+}
+
 static void* conc_submit_worker(void* arg) {
     VkQueue q = (VkQueue)arg;
     assert(QueueSubmit2(q, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -1026,5 +1049,58 @@ int main(void) {
         free(conc_dev.uds_writes);
         pthread_mutex_destroy(&conc_dev.uds_lock);
         puts("Vulkan adapter: concurrent descriptor flush synchronization passed");
+    }
+
+    // Emulated pipelineCreationCacheControl: guarded requests (FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+    // must conservatively return VK_PIPELINE_COMPILE_REQUIRED with VK_NULL_HANDLE and never invoke
+    // the driver compiler, while unguarded requests still compile normally.
+    {
+        Physical guard_phys = {.adapted = 1, .emulate_cache_ctrl = 1};
+        Device guard_dev = {0};
+        guard_dev.handle = (VkDevice)(uintptr_t)0x6001;
+        guard_dev.physical = &guard_phys;
+        guard_dev.CreateComputePipelines = mock_create_compute_pipes;
+        guard_dev.CreateGraphicsPipelines = mock_create_gfx_pipes;
+        map_put(&devices, H(guard_dev.handle), &guard_dev);
+
+        mock_compute_pipe_calls = 0;
+        VkComputePipelineCreateInfo c_guarded = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+            .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"},
+        };
+        VkPipeline cp = (VkPipeline)(uintptr_t)0xdead;
+        assert(CreateComputePipelines(guard_dev.handle, VK_NULL_HANDLE, 1, &c_guarded, NULL, &cp) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(cp == VK_NULL_HANDLE);
+        assert(mock_compute_pipe_calls == 0);
+
+        // Mixed batch: guarded entry returns null, unguarded entry compiles once.
+        VkComputePipelineCreateInfo c_batch[2] = {
+            c_guarded,
+            {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+             .flags = 0,
+             .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"}},
+        };
+        VkPipeline cp2[2] = {(VkPipeline)(uintptr_t)0xdead, (VkPipeline)(uintptr_t)0xbeef};
+        assert(CreateComputePipelines(guard_dev.handle, VK_NULL_HANDLE, 2, c_batch, NULL, cp2) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(cp2[0] == VK_NULL_HANDLE && cp2[1] != VK_NULL_HANDLE);
+        assert(mock_compute_pipe_calls == 1);
+
+        // Guarded graphics pipeline request also returns VK_PIPELINE_COMPILE_REQUIRED without compiling.
+        mock_gfx_pipe_calls = 0;
+        VkGraphicsPipelineCreateInfo g_guarded = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+        };
+        VkPipeline gp = (VkPipeline)(uintptr_t)0xdead;
+        assert(CreateGraphicsPipelines(guard_dev.handle, VK_NULL_HANDLE, 1, &g_guarded, NULL, &gp) ==
+               VK_PIPELINE_COMPILE_REQUIRED);
+        assert(gp == VK_NULL_HANDLE);
+        assert(mock_gfx_pipe_calls == 0);
+
+        map_take(&devices, H(guard_dev.handle));
+        puts("Vulkan adapter: compile-required pipeline guard passed");
     }
 }

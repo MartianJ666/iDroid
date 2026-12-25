@@ -1660,6 +1660,16 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
     VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < n; i++) {
         const VkGraphicsPipelineCreateInfo* in = &infos[i];
+        if (d->physical->emulate_cache_ctrl &&
+            (in->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
+            out[i] = VK_NULL_HANDLE;
+            if (result == VK_SUCCESS) result = VK_PIPELINE_COMPILE_REQUIRED;
+            if (in->flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) {
+                for (uint32_t j = i + 1; j < n; j++) out[j] = VK_NULL_HANDLE;
+                break;
+            }
+            continue;
+        }
         uint32_t dyn = 0;
         if (in->pDynamicState)
             for (uint32_t j = 0; j < in->pDynamicState->dynamicStateCount; j++)
@@ -1738,24 +1748,67 @@ static VkResult VKAPI_CALL CreateComputePipelines(VkDevice dev, VkPipelineCache 
     Physical* phys = d->physical;
     if (!phys->emulate_cache_ctrl && !phys->emulate_subgroup_ctrl)
         return d->CreateComputePipelines(dev, cache, n, infos, alloc, out);
-    VkComputePipelineCreateInfo* copy = calloc(n, sizeof *copy);
+    int any_guarded = 0;
+    if (phys->emulate_cache_ctrl) {
+        for (uint32_t i = 0; i < n; i++)
+            if (infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+                any_guarded = 1;
+                break;
+            }
+    }
     Block* arena = NULL;
+    if (!any_guarded) {
+        VkComputePipelineCreateInfo* copy = calloc(n, sizeof *copy);
+        for (uint32_t i = 0; i < n; i++) {
+            copy[i] = infos[i];
+            copy[i].pNext = copy_chain(&arena, infos[i].pNext, phys);
+            if (phys->emulate_cache_ctrl)
+                copy[i].flags &= ~VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
+            if (phys->emulate_subgroup_ctrl) {
+                copy[i].stage.flags &=
+                    ~(VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT |
+                      VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
+                copy[i].stage.pNext = copy_chain(&arena, infos[i].stage.pNext, phys);
+            }
+        }
+        VkResult r = d->CreateComputePipelines(dev, cache, n, copy, alloc, out);
+        arena_free(arena);
+        free(copy);
+        return r;
+    }
+    // Without native pipelineCreationCacheControl, never strip FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    // and compile a guarded shader in-process; conservatively report VK_PIPELINE_COMPILE_REQUIRED.
+    VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < n; i++) {
-        copy[i] = infos[i];
-        copy[i].pNext = copy_chain(&arena, infos[i].pNext, phys);
-        if (phys->emulate_cache_ctrl)
-            copy[i].flags &= ~(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
-                               VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT);
+        if (infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+            out[i] = VK_NULL_HANDLE;
+            if (result == VK_SUCCESS) result = VK_PIPELINE_COMPILE_REQUIRED;
+            if (infos[i].flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) {
+                for (uint32_t j = i + 1; j < n; j++) out[j] = VK_NULL_HANDLE;
+                break;
+            }
+            continue;
+        }
+        VkComputePipelineCreateInfo ci = infos[i];
+        ci.pNext = copy_chain(&arena, infos[i].pNext, phys);
+        ci.flags &= ~VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
         if (phys->emulate_subgroup_ctrl) {
-            copy[i].stage.flags &= ~(VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT |
-                                     VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
-            copy[i].stage.pNext = copy_chain(&arena, infos[i].stage.pNext, phys);
+            ci.stage.flags &= ~(VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT |
+                                VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
+            ci.stage.pNext = copy_chain(&arena, infos[i].stage.pNext, phys);
+        }
+        VkResult r = d->CreateComputePipelines(dev, cache, 1, &ci, alloc, &out[i]);
+        if (r != VK_SUCCESS) {
+            out[i] = VK_NULL_HANDLE;
+            result = r;
+            if (infos[i].flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) {
+                for (uint32_t j = i + 1; j < n; j++) out[j] = VK_NULL_HANDLE;
+                break;
+            }
         }
     }
-    VkResult r = d->CreateComputePipelines(dev, cache, n, copy, alloc, out);
     arena_free(arena);
-    free(copy);
-    return r;
+    return result;
 }
 
 static void VKAPI_CALL DestroyPipeline(VkDevice dev, VkPipeline pipeline,
