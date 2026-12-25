@@ -505,6 +505,66 @@ int main(void) {
     other_m_vendor.vendorID = 0x13B5;
     assert(verified_maleoon_driver(&other_m_vendor) == 0);
 
+    VkPhysicalDeviceProperties ok_m910 = {.vendorID = 0x19e5, .driverVersion = 0x761b408fu};
+    strcpy(ok_m910.deviceName, "Maleoon 910");
+    assert(verified_maleoon_910_driver(&ok_m910) == 1);
+    assert(verified_maleoon_910_driver(&ok_maleoon) == 0);
+    VkPhysicalDeviceProperties other_m910_drv = ok_m910;
+    other_m910_drv.driverVersion = 0x761b4090u;
+    assert(verified_maleoon_910_driver(&other_m910_drv) == 0);
+
+    // Maleoon 910 BDA uvec2<->ptr and uvec2<->u64 OpBitcast lowering
+    {
+        const uint32_t bda_spv[] = {
+            0x07230203u, 0x00010400u, 0, 20, 0,
+            (2u << 16) | 17u, 1u,     // Shader
+            (2u << 16) | 17u, 11u,    // Int64
+            (2u << 16) | 17u, 5347u,  // PhysicalStorageBufferAddresses
+            (3u << 16) | 14u, 5348u, 1u,
+            (4u << 16) | 21u, 1u, 32u, 0u,  // %1 = u32
+            (4u << 16) | 23u, 2u, 1u, 2u,   // %2 = uvec2
+            (4u << 16) | 21u, 3u, 64u, 0u,  // %3 = u64
+            (4u << 16) | 32u, 4u, 5349u, 1u,// %4 = ptr PSB u32
+            (2u << 16) | 19u, 5u,           // %5 = void
+            (3u << 16) | 33u, 6u, 5u,       // %6 = fn()
+            (4u << 16) | 43u, 1u, 7u, 1u,   // %7 = u32 1
+            (5u << 16) | 54u, 5u, 8u, 0u, 6u, // OpFunction
+            (2u << 16) | 248u, 9u,          // OpLabel
+            (5u << 16) | 80u, 2u, 10u, 7u, 7u, // %10 = uvec2(1,1)
+            (4u << 16) | 124u, 3u, 11u, 10u,   // %11 = OpBitcast u64 %10
+            (4u << 16) | 120u, 4u, 12u, 11u,   // %12 = OpConvertUToPtr %4 %11
+            (4u << 16) | 117u, 3u, 13u, 12u,   // %13 = OpConvertPtrToU %3 %12
+            (1u << 16) | 253u,
+            (1u << 16) | 56u,
+        };
+        size_t nw = 0;
+        uint32_t* bda = lower_bda_uvec2_ptr(bda_spv, sizeof bda_spv / 4, &nw);
+        assert(bda != NULL);
+        int saw_utoptr = 0, saw_ptrtou = 0, saw_bitcast_ptr = 0;
+        for (size_t i = 5; i < nw;) {
+            uint32_t n = bda[i] >> 16, op = bda[i] & 0xffff;
+            if (op == 120) saw_utoptr = 1;
+            if (op == 117) saw_ptrtou = 1;
+            if (op == 124 && bda[i + 1] == 4u && bda[i + 2] == 12u && bda[i + 3] == 10u)
+                saw_bitcast_ptr = 1;
+            i += n;
+        }
+        assert(!saw_utoptr && !saw_ptrtou && saw_bitcast_ptr);
+        size_t nw2 = 0;
+        uint32_t* bc = lower_bitcast_64_v2x32(bda, nw, &nw2);
+        assert(bc != NULL);
+        int saw_u64_bitcast = 0;
+        for (size_t i = 5; i < nw2;) {
+            uint32_t n = bc[i] >> 16, op = bc[i] & 0xffff;
+            if (op == 124 && bc[i + 1] == 3u && bc[i + 2] == 11u) saw_u64_bitcast = 1;
+            i += n;
+        }
+        assert(!saw_u64_bitcast);
+        free(bc);
+        free(bda);
+    }
+    puts("Vulkan adapter: Maleoon 910 filter, BDA uvec2<->ptr and u64 bitcast lowering passed");
+
     // Maleoon SPIR-V *ArrayDynamicIndexing capability strip: removes caps 28..31 only in the
     // capability section, preserves other caps and module body, and returns NULL when unneeded.
     {
@@ -704,7 +764,7 @@ int main(void) {
             (1u << 16) | 56u,                           // OpFunctionEnd
         };
         size_t nw = 0;
-        uint32_t* kept = rewrite_spirv(mod, sizeof mod / 4, &nw, 1);
+        uint32_t* kept = rewrite_spirv(mod, sizeof mod / 4, &nw, 1, 0);
         assert(kept != NULL);
         int found_init_var = 0;
         for (size_t i = 5; i < nw; i += kept[i] >> 16)
@@ -713,7 +773,7 @@ int main(void) {
         assert(found_init_var);
         free(kept);
 
-        uint32_t* emu = rewrite_spirv(mod, sizeof mod / 4, &nw, 0);
+        uint32_t* emu = rewrite_spirv(mod, sizeof mod / 4, &nw, 0, 0);
         assert(emu != NULL);
         int stripped_var = 0, saw_fn_var = 0, saw_branch_cond = 0, saw_store = 0, saw_barrier = 0;
         for (size_t i = 5; i < nw; i += emu[i] >> 16) {
@@ -841,5 +901,48 @@ int main(void) {
         free(adapted_in);
         next_gipa = saved_gipa;
         puts("Vulkan adapter: GetInstanceProcAddr device wrapper gating passed");
+    }
+
+    // Coalescing deferred image/sampler descriptor updates: dedup latest seq, merge contiguous runs,
+    // split across gaps and different (set, binding, type).
+    {
+        VkDescriptorSet s1 = (VkDescriptorSet)(uintptr_t)0x1001;
+        VkDescriptorSet s2 = (VkDescriptorSet)(uintptr_t)0x1002;
+        VkImageView v10_old = (VkImageView)(uintptr_t)0x2001;
+        VkImageView v10_new = (VkImageView)(uintptr_t)0x2002;
+        VkImageView v11 = (VkImageView)(uintptr_t)0x2003;
+        VkImageView v12 = (VkImageView)(uintptr_t)0x2004;
+        VkImageView v20 = (VkImageView)(uintptr_t)0x2005;
+        VkImageView v_b1 = (VkImageView)(uintptr_t)0x2006;
+        VkImageView v_s2 = (VkImageView)(uintptr_t)0x2007;
+
+        PendingUds entries[7] = {
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12, 1, {VK_NULL_HANDLE, v12, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 2, {VK_NULL_HANDLE, v10_old, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 11, 3, {VK_NULL_HANDLE, v11, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 4, {VK_NULL_HANDLE, v10_new, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 20, 5, {VK_NULL_HANDLE, v20, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s1, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 6, {VK_NULL_HANDLE, v_b1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+            {s2, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10, 7, {VK_NULL_HANDLE, v_s2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+        };
+        VkDescriptorImageInfo infos[7];
+        VkWriteDescriptorSet writes[7];
+        uint32_t nw = coalesce_pending_uds(entries, 7, infos, writes);
+        assert(nw == 4);
+        assert(writes[0].dstSet == s1 && writes[0].dstBinding == 0 &&
+               writes[0].dstArrayElement == 10 && writes[0].descriptorCount == 3);
+        assert(writes[0].pImageInfo[0].imageView == v10_new);
+        assert(writes[0].pImageInfo[1].imageView == v11);
+        assert(writes[0].pImageInfo[2].imageView == v12);
+        assert(writes[1].dstSet == s1 && writes[1].dstBinding == 0 &&
+               writes[1].dstArrayElement == 20 && writes[1].descriptorCount == 1 &&
+               writes[1].pImageInfo[0].imageView == v20);
+        assert(writes[2].dstSet == s1 && writes[2].dstBinding == 1 &&
+               writes[2].dstArrayElement == 10 && writes[2].descriptorCount == 1 &&
+               writes[2].pImageInfo[0].imageView == v_b1);
+        assert(writes[3].dstSet == s2 && writes[3].dstBinding == 0 &&
+               writes[3].dstArrayElement == 10 && writes[3].descriptorCount == 1 &&
+               writes[3].pImageInfo[0].imageView == v_s2);
+        puts("Vulkan adapter: descriptor update coalescing passed");
     }
 }
